@@ -1,8 +1,21 @@
 
-import { ShieldAlert, Network, ShieldCheck, Database, LayoutDashboard, Settings } from 'lucide-react';
+import { ShieldAlert, Network, ShieldCheck, Database, LayoutDashboard, Settings, LogOut } from 'lucide-react';
 import { motion } from 'framer-motion';
 
-export const Sidebar = () => {
+interface SidebarProps {
+  activePage: string;
+  onNavigate: (page: string) => void;
+  onLogout: () => void;
+}
+
+const navItems = [
+  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'cybertwin', label: 'Cyber Twin Model', icon: Network },
+  { id: 'compliance', label: 'Compliance', icon: ShieldCheck },
+  { id: 'assets', label: 'Asset Inventory', icon: Database },
+];
+
+export const Sidebar: React.FC<SidebarProps> = ({ activePage, onNavigate, onLogout }) => {
   return (
     <motion.aside 
       initial={{ x: -250 }}
@@ -23,29 +36,54 @@ export const Sidebar = () => {
       <nav className="flex flex-col gap-2 px-4 flex-1">
         <div className="text-xs font-semibold text-slate-500 uppercase tracking-widest mb-2 px-2">Core Modules</div>
         
-        <button className="flex items-center gap-3 text-cyber-blue bg-cyber-blue/10 p-3 rounded-xl border border-cyber-blue/30 w-full text-left font-medium transition-all shadow-[0_0_15px_rgba(0,212,255,0.1)]">
-          <Network size={20} /> 
-          <span>Cyber Twin Model</span>
-          <div className="ml-auto w-2 h-2 rounded-full bg-cyber-blue animate-pulse" />
-        </button>
-
-        <button className="flex items-center gap-3 text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 p-3 rounded-xl w-full text-left font-medium transition-colors">
-          <LayoutDashboard size={20} /> Dashboard
-        </button>
-        
-        <button className="flex items-center gap-3 text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 p-3 rounded-xl w-full text-left font-medium transition-colors">
-          <ShieldCheck size={20} /> Compliance
-        </button>
-
-        <button className="flex items-center gap-3 text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 p-3 rounded-xl w-full text-left font-medium transition-colors">
-          <Database size={20} /> Asset Inventory
-        </button>
+        {navItems.map((navItem) => {
+          const isActive = activePage === navItem.id;
+          const Icon = navItem.icon;
+          return (
+            <motion.button
+              key={navItem.id}
+              whileHover={{ scale: 1.01 }}
+              whileTap={{ scale: 0.99 }}
+              onClick={() => onNavigate(navItem.id)}
+              className={`flex items-center gap-3 p-3 rounded-xl w-full text-left font-medium transition-all ${
+                isActive
+                  ? 'text-cyber-blue bg-cyber-blue/10 border border-cyber-blue/30 shadow-[0_0_15px_rgba(0,212,255,0.1)]'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 border border-transparent'
+              }`}
+            >
+              <Icon size={20} />
+              <span>{navItem.label}</span>
+              {isActive && <div className="ml-auto w-2 h-2 rounded-full bg-cyber-blue animate-pulse" />}
+            </motion.button>
+          );
+        })}
       </nav>
 
-      <div className="p-4 mt-auto">
-        <button className="flex items-center gap-3 text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 p-3 rounded-xl w-full text-left font-medium transition-colors">
-          <Settings size={20} /> Settings
-        </button>
+      <div className="p-4 mt-auto flex flex-col gap-2">
+        <motion.button
+          whileHover={{ scale: 1.01 }}
+          whileTap={{ scale: 0.99 }}
+          onClick={() => onNavigate('settings')}
+          className={`flex items-center gap-3 p-3 rounded-xl w-full text-left font-medium transition-all ${
+            activePage === 'settings'
+              ? 'text-cyber-blue bg-cyber-blue/10 border border-cyber-blue/30 shadow-[0_0_15px_rgba(0,212,255,0.1)]'
+              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 border border-transparent'
+          }`}
+        >
+          <Settings size={20} />
+          <span>Settings</span>
+          {activePage === 'settings' && <div className="ml-auto w-2 h-2 rounded-full bg-cyber-blue animate-pulse" />}
+        </motion.button>
+
+        <motion.button
+          whileHover={{ scale: 1.01 }}
+          whileTap={{ scale: 0.99 }}
+          onClick={onLogout}
+          className="flex items-center gap-3 text-slate-500 hover:text-cyber-red hover:bg-cyber-red/5 p-3 rounded-xl w-full text-left font-medium transition-all border border-transparent"
+        >
+          <LogOut size={20} />
+          <span>Logout</span>
+        </motion.button>
       </div>
     </motion.aside>
   );
