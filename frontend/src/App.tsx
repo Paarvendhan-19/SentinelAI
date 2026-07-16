@@ -1,17 +1,20 @@
 import React, { useEffect, useState, useRef, FormEvent } from 'react';
 import ReactFlow, { Background, Controls, MiniMap, useNodesState, useEdgesState, MarkerType } from 'reactflow';
-import type { Node, Edge } from 'reactflow'; // <-- The Fix: Exporting Node and Edge explicitly as Types
+import type { Node, Edge } from 'reactflow';
 import 'reactflow/dist/style.css';
 import {
   ShieldAlert, Network, RefreshCw, Radio, ShieldCheck, Terminal, ShieldX,
-  Cpu, ServerCrash, CheckCircle2, AlertTriangle, Info, Clock, Zap, BarChart3
+  ServerCrash, CheckCircle2, AlertTriangle, Info, Clock, Download
 } from 'lucide-react';
+import { jsPDF } from "jspdf";
 
 // --- TypeScript Interfaces ---
 interface TopologyNode {
   id: string;
   type: string;
   criticality: number;
+  is_internet_facing: boolean;
+  contains_pii: boolean;
 }
 
 interface TopologyEdge {
@@ -26,37 +29,25 @@ interface AuditLog {
   type: 'info' | 'warning' | 'critical' | 'success';
 }
 
-interface MitreStep {
-  node_id: string;
-  tactic: string;
-  technique_id: string;
-  technique_name: string;
-  next_predicted_target: string;
-  containment_action: string;
-}
-
 interface SimulationResult {
-  status: string;
-  entry_point: string;
-  target_asset: string;
-  nodes_compromised: number;
-  attack_path: string[];
+  flagged_asset_id?: string;
   gmis_score: number;
   risk_tier: string;
-  compliance_intelligence: {
-    severity: string;
-    action_required: string;
-    regulatory_framework: string;
+  patch_window_status?: string;
+  lateral_attack_path?: string;
+  compliance_reports?: {
+    cert_in_report?: string;
+    dpdp_board_notice?: string;
+    consumer_advisory?: string;
+    error?: string;
   };
-  mitre_attack_timeline: MitreStep[];
-  dpdp_status: string;
 }
 
 // --- Helper Functions ---
 const getPositionForNode = (id: string) => {
   const layouts: Record<string, { x: number; y: number }> = {
     "Internet": { x: 50, y: 150 },
-    "Outer_Gateway": { x: 250, y: 150 },
+    "Public_Gateway": { x: 250, y: 150 },
     "CBSE_Exam_Portal": { x: 500, y: 50 },
     "Core_Subnet_Router": { x: 500, y: 250 },
     "Citizen_Identity_Service": { x: 750, y: 320 },
@@ -74,11 +65,14 @@ export default function App() {
   const [loading, setLoading] = useState<boolean>(true);
 
   const [entryPoint, setEntryPoint] = useState<string>('Internet');
-  const [targetAsset, setTargetAsset] = useState<string>('PostgreSQL_DB');
+  const [targetAsset, setTargetAsset] = useState<string>('Public_Gateway');
   const [exploitability, setExploitability] = useState<number>(85);
 
   const [simResult, setSimResult] = useState<SimulationResult | null>(null);
   const [runningSim, setRunningSim] = useState<boolean>(false);
+  const [activeTab, setActiveTab] = useState<'cert_in' | 'dpbi' | 'consumer'>('cert_in');
+  
+  const [countdown, setCountdown] = useState<number | null>(null);
 
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const logEndRef = useRef<HTMLDivElement>(null);
@@ -86,6 +80,21 @@ export default function App() {
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [auditLogs]);
+
+  useEffect(() => {
+    let timer: any;
+    if (countdown !== null && countdown > 0) {
+      timer = setInterval(() => setCountdown(prev => (prev !== null ? prev - 1 : null)), 1000);
+    }
+    return () => clearInterval(timer);
+  }, [countdown]);
+
+  const formatTime = (seconds: number) => {
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
+    const s = seconds % 60;
+    return `${h.toString().padStart(2, '0')}h ${m.toString().padStart(2, '0')}m ${s.toString().padStart(2, '0')}s`;
+  };
 
   const addLog = (message: string, type: AuditLog['type']) => {
     const now = new Date();
@@ -110,8 +119,14 @@ export default function App() {
           data: {
             label: (
               <div className="p-1 font-sans text-center">
-                <div className="font-bold text-xs tracking-wide text-slate-100">{node.id.replace(/_/g, ' ')}</div>
-                <div className="text-[10px] uppercase font-mono mt-1 text-blue-400">{node.type}</div>
+                <div className="font-bold text-xs tracking-wide text-slate-100 flex items-center justify-center gap-1">
+                  {node.id.replace(/_/g, ' ')}
+                  {node.contains_pii && <span className="text-pink-400" title="Contains PII">*</span>}
+                </div>
+                <div className="text-[10px] uppercase font-mono mt-1 text-blue-400">
+                  {node.type}
+                  {node.is_internet_facing && <span className="text-yellow-400 ml-1" title="Internet Facing">(Public)</span>}
+                </div>
               </div>
             )
           },
@@ -121,6 +136,7 @@ export default function App() {
             border: isCritical ? '2px solid #ef4444' : '1px solid #334155',
             borderRadius: '10px',
             width: 180,
+            transition: 'all 0.3s ease'
           }
         };
       });
@@ -136,6 +152,8 @@ export default function App() {
 
       setNodes(formattedNodes);
       setEdges(formattedEdges);
+      setCountdown(null);
+      setSimResult(null);
       addLog(`Synchronized ${data.nodes.length} nodes and ${data.edges.length} edges successfully.`, "success");
     } catch (err) {
       console.error(err);
@@ -155,10 +173,31 @@ export default function App() {
     try {
       setRunningSim(true);
       setAuditLogs([]);
-      addLog(`Initiating threat vector simulation targeting [${targetAsset}]...`, "info");
-      addLog(`[Agent 1] Isolation Forest Anomaly Engine running on feature vectors...`, "warning");
-
-      const res = await fetch('http://127.0.0.1:8000/api/v1/simulations/run', {
+      setSimResult(null);
+      setActiveTab('cert_in');
+      setCountdown(null);
+      
+      // Immediately reset all nodes' glowing styles
+      setNodes((nds) => nds.map((n) => {
+        const resetStyle = { ...n.style };
+        delete resetStyle.border;
+        delete resetStyle.boxShadow;
+        return { ...n, className: "", style: resetStyle };
+      }));
+      
+      // Start SSE for live logs
+      const eventSource = new EventSource(`http://127.0.0.1:8000/api/v1/stream-logs?asset=${targetAsset}`);
+      eventSource.onmessage = (event) => {
+        try {
+          const log = JSON.parse(event.data);
+          addLog(log.message, log.type);
+        } catch (e) {
+          console.error("Failed to parse log", e);
+        }
+      };
+      
+      // Trigger API Post to run LangGraph logic
+      const res = await fetch('http://127.0.0.1:8000/api/v1/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -170,46 +209,85 @@ export default function App() {
 
       const data: SimulationResult = await res.json();
       setSimResult(data);
+      
+      if (data.patch_window_status?.includes("12-hour")) {
+        setCountdown(12 * 3600); // 12 hours
+      } else if (data.patch_window_status?.includes("72-hour")) {
+        setCountdown(72 * 3600); // 72 hours
+      }
 
-      addLog(`[Agent 1] Evaluated Target Path. GMIS Score: ${data.gmis_score} (${data.risk_tier})`, data.gmis_score >= 85 ? "critical" : "warning");
-      addLog(`[Agent 2] Markov Chain calculated probable next-hop vectors for ${data.nodes_compromised} nodes.`, "info");
-
-      data.mitre_attack_timeline.forEach((step) => {
-        addLog(`[SOAR Execution] ${step.node_id}: Automated action -> ${step.containment_action}`, "success");
-      });
-
-      addLog(`[Agent 3] Llama 3.1 Generated Directive: ${data.compliance_intelligence.severity}`, data.gmis_score >= 85 ? "critical" : "success");
-      addLog(`[Agent 3] DPDP Protocol Enforced: ${data.dpdp_status}`, "success");
-
-      if (data.attack_path) {
+      if (data.flagged_asset_id) {
         setNodes((nds) => nds.map((n) => {
-          const isCompromised = data.attack_path.includes(n.id);
+          if (n.id === data.flagged_asset_id) {
+            return {
+              ...n,
+              className: "animate-pulse",
+              style: {
+                ...n.style,
+                border: '2px solid #ef4444',
+                boxShadow: '0 0 20px rgba(239, 68, 68, 0.8)'
+              }
+            };
+          }
           return {
             ...n,
+            className: "",
             style: {
               ...n.style,
-              border: isCompromised ? '2px solid #dc2626' : '1px solid #334155',
-              background: isCompromised ? '#450a0a' : '#0f172a'
+              border: '1px solid #334155',
+              boxShadow: 'none'
             }
           };
         }));
-        setEdges((eds) => eds.map((e) => {
-          const sourceIdx = data.attack_path.indexOf(e.source);
-          const targetIdx = data.attack_path.indexOf(e.target);
-          const isPathActive = sourceIdx !== -1 && targetIdx !== -1 && targetIdx === sourceIdx + 1;
-          return {
-            ...e,
-            style: { stroke: isPathActive ? '#dc2626' : '#475569', strokeWidth: isPathActive ? 3 : 2 },
-            markerEnd: { type: MarkerType.ArrowClosed, color: isPathActive ? '#dc2626' : '#475569' }
-          };
-        }));
       }
+
+      // Close EventSource when complete
+      setTimeout(() => eventSource.close(), 6000); 
+
     } catch (err) {
       console.error(err);
-      addLog("Multi-Agent Simulation loop encountered a fatal error.", "critical");
+      addLog("LangGraph Agent Execution failed.", "critical");
     } finally {
       setRunningSim(false);
     }
+  };
+
+  const downloadPDF = () => {
+    if (!simResult || !simResult.compliance_reports) return;
+    const doc = new jsPDF();
+    
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(22);
+    doc.setTextColor(220, 38, 38); // Red title
+    doc.text("SentinelAI Regulatory Auto-Drafts", 20, 20);
+    
+    doc.setFont("helvetica", "normal");
+    doc.setTextColor(0, 0, 0);
+    doc.setFontSize(14);
+    doc.text("CERT-In 6-Hour Preliminary Report:", 20, 35);
+    doc.setFontSize(10);
+    const certText = doc.splitTextToSize(simResult.compliance_reports.cert_in_report || "N/A", 170);
+    doc.text(certText, 20, 45);
+    
+    doc.addPage();
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(14);
+    doc.text("DPBI 72-Hour Notice (Data Protection Board):", 20, 20);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(10);
+    const dpbiText = doc.splitTextToSize(simResult.compliance_reports.dpdp_board_notice || "N/A", 170);
+    doc.text(dpbiText, 20, 30);
+    
+    doc.addPage();
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(14);
+    doc.text("Consumer Advisory Notice:", 20, 20);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(10);
+    const consumerText = doc.splitTextToSize(simResult.compliance_reports.consumer_advisory || "N/A", 170);
+    doc.text(consumerText, 20, 30);
+    
+    doc.save("SentinelAI_Compliance_Artifacts.pdf");
   };
 
   const LogIcon = ({ type }: { type: AuditLog['type'] }) => {
@@ -231,7 +309,7 @@ export default function App() {
         </div>
         <nav className="flex flex-col gap-2">
           <button className="flex items-center gap-3 text-slate-200 bg-slate-800 p-3 rounded-lg border border-slate-700 w-full text-left font-medium">
-            <Network size={20} className="text-blue-500" /> Cyber Twin Model
+            <Network size={20} className="text-blue-500" /> Risk Prioritization Engine
           </button>
         </nav>
       </aside>
@@ -240,7 +318,7 @@ export default function App() {
         <header className="flex justify-between items-end border-b border-slate-800 pb-5 shrink-0">
           <div>
             <h1 className="text-3xl font-bold tracking-tight">National Security Cyber Resilience Engine</h1>
-            <p className="text-slate-400 text-sm mt-1">Multi-Agent LangGraph Architecture Dashboard</p>
+            <p className="text-slate-400 text-sm mt-1">Cost of Inaction & Compliance Simulator</p>
           </div>
           <button onClick={fetchTopology} className="flex items-center gap-2 border border-slate-700 bg-slate-800 hover:bg-slate-700 px-4 py-2 rounded-lg text-sm transition-colors">
             <RefreshCw size={16} /> Sync Infrastructure Topology
@@ -251,12 +329,13 @@ export default function App() {
         <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 shrink-0">
           <form onSubmit={runSimulation} className="bg-slate-900 border border-slate-800 p-5 rounded-xl flex flex-col gap-4">
             <h3 className="font-semibold text-sm text-slate-300 flex items-center gap-2 border-b border-slate-800 pb-2">
-              <Radio size={16} className="text-red-500 animate-pulse" /> Agent Initialization Vectors
+              <Radio size={16} className="text-red-500 animate-pulse" /> Threat Intelligence Feeds
             </h3>
 
             <div className="flex flex-col gap-1.5">
               <label className="text-xs text-slate-400 font-medium">Target National Asset</label>
               <select value={targetAsset} onChange={(e) => setTargetAsset(e.target.value)} className="w-full bg-slate-950 border border-slate-700 p-2.5 rounded-lg text-sm text-slate-200 outline-none focus:border-blue-500">
+                <option value="Public_Gateway">Public Gateway (Internet Facing)</option>
                 <option value="PostgreSQL_DB">PostgreSQL Central Core Database</option>
                 <option value="Citizen_Identity_Service">Citizen Identity Service Microservice</option>
                 <option value="CBSE_Exam_Portal">CBSE National Exam Records Portal</option>
@@ -264,19 +343,19 @@ export default function App() {
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <label className="text-xs text-slate-400 font-medium">Exploitability Complexity Score: {exploitability}</label>
+              <label className="text-xs text-slate-400 font-medium">Exploitability Score: {exploitability}</label>
               <input type="range" min="10" max="100" value={exploitability} onChange={(e) => setExploitability(Number(e.target.value))} className="w-full accent-blue-500 bg-slate-950 h-2 rounded-lg cursor-pointer" />
             </div>
 
             <button type="submit" disabled={runningSim} className="w-full bg-blue-600 hover:bg-blue-500 text-white font-medium p-2.5 rounded-lg text-sm transition-colors mt-2 disabled:opacity-50">
-              {runningSim ? "Running Multi-Agent Workflows..." : "Execute Agent Simulation"}
+              {runningSim ? "Running Multi-Agent Workflows..." : "Execute Risk Assessment"}
             </button>
           </form>
 
-          {/* COMPLIANCE AGENT OUTPUTS */}
+          {/* RISK & MITIGATION OUTPUTS */}
           <div className="xl:col-span-2 bg-slate-900 border border-slate-800 p-5 rounded-xl flex flex-col justify-between">
             <h3 className="font-semibold text-sm text-slate-300 flex items-center gap-2 border-b border-slate-800 pb-2">
-              <ShieldCheck size={18} className="text-emerald-500" /> Agent 3: Regulatory Compliance Directives (Llama 3.1)
+              <ShieldCheck size={18} className="text-emerald-500" /> Agent Evaluated Risk & Remediation Status
             </h3>
             {simResult ? (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4 my-2">
@@ -285,14 +364,24 @@ export default function App() {
                   <div className={`text-3xl font-extrabold mt-2 ${simResult.gmis_score >= 85 ? 'text-red-500' : 'text-orange-500'}`}>{simResult.gmis_score}</div>
                   <div className="text-[10px] text-slate-500 mt-1 uppercase tracking-widest font-mono">{simResult.risk_tier}</div>
                 </div>
-                <div className="bg-slate-950 p-4 rounded-lg border border-slate-800 md:col-span-2 flex flex-col gap-2">
+                <div className="bg-slate-950 p-4 rounded-lg border border-slate-800 md:col-span-2 flex flex-col gap-2 relative overflow-hidden">
                   <div className="text-xs font-semibold text-orange-400 flex items-center gap-1.5">
-                    <Terminal size={14} /> CERT-In Mandatory Incident Directive
+                    <Clock size={14} /> Active Mitigation Window
                   </div>
-                  <p className="text-xs text-slate-300 leading-relaxed font-mono">{simResult.compliance_intelligence?.action_required}</p>
+                  <p className="text-xs text-slate-300 leading-relaxed font-mono">{simResult.patch_window_status}</p>
+                  
+                  {countdown !== null && (
+                    <div className="absolute right-4 top-4 font-mono font-bold text-red-500 animate-pulse text-xl">
+                      {formatTime(countdown)}
+                    </div>
+                  )}
+
                   <div className="border-t border-slate-900 pt-2 mt-1">
-                    <span className="text-[10px] font-mono bg-emerald-950/50 text-emerald-400 border border-emerald-900/50 px-2 py-0.5 rounded">
-                      DPDP Protocol: {simResult.dpdp_status}
+                    <div className="text-[10px] font-mono text-emerald-400 font-bold mb-1">
+                      Predicted Lateral Attack Path:
+                    </div>
+                    <span className="text-[10px] text-slate-400 bg-slate-900 border border-slate-800 px-2 py-1 block rounded">
+                      {simResult.lateral_attack_path}
                     </span>
                   </div>
                 </div>
@@ -305,28 +394,49 @@ export default function App() {
           </div>
         </div>
 
-        {/* MITRE MITIGATOR AGENT OUTPUTS */}
-        {simResult && simResult.mitre_attack_timeline && (
+        {/* COMPLIANCE TABS */}
+        {simResult && simResult.compliance_reports && (
           <div className="bg-slate-900 border border-slate-800 p-5 rounded-xl flex flex-col gap-4 shrink-0">
-            <h3 className="font-semibold text-sm text-slate-300 flex items-center gap-2 border-b border-slate-800 pb-2">
-              <Cpu size={16} className="text-blue-400" /> Agent 2: Markov Prediction Timeline & SOAR Playbooks
-            </h3>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-              {simResult.mitre_attack_timeline.map((step, index) => (
-                <div key={index} className="bg-slate-950 border border-slate-800 p-4 rounded-lg flex flex-col gap-2 shadow-lg">
-                  <div className="flex justify-between items-center border-b border-slate-900 pb-1.5">
-                    <span className="text-xs font-bold font-mono text-blue-400">{step.node_id.replace(/_/g, ' ')}</span>
-                    <span className="text-[10px] font-mono bg-slate-800 text-slate-300 px-1.5 py-0.5 rounded">{step.technique_id}</span>
-                  </div>
-                  <div className="text-xs text-slate-300"><span className="text-slate-500 font-medium">Tactic:</span> {step.tactic}</div>
-                  <div className="text-xs text-slate-300"><span className="text-slate-500 font-medium">Predicted TTP:</span> {step.technique_name}</div>
-                  <div className="text-xs text-slate-300"><span className="text-slate-500 font-medium">Next Probable Target:</span> <span className="text-red-400 font-mono text-[11px]">{step.next_predicted_target}</span></div>
-                  <div className="mt-2 pt-2 border-t border-slate-900 text-[11px] text-emerald-400 bg-emerald-950/20 p-2 rounded border border-emerald-900/30">
-                    <span className="font-bold block text-[10px] uppercase tracking-wider text-emerald-500 mb-0.5">Autonomous Countermeasure</span>
-                    {step.containment_action}
-                  </div>
-                </div>
-              ))}
+            <div className="flex justify-between items-center border-b border-slate-800 pb-2">
+              <h3 className="font-semibold text-sm text-slate-300 flex items-center gap-2">
+                <ShieldCheck size={18} className="text-emerald-500" /> Compliance Auto-Drafts (Llama 3.1 JSON Mode)
+              </h3>
+              <button onClick={downloadPDF} className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs px-3 py-1.5 rounded transition-colors">
+                <Download size={14} /> Generate Compliance Artifacts
+              </button>
+            </div>
+            
+            <div className="flex gap-4 border-b border-slate-800">
+              <button 
+                onClick={() => setActiveTab('cert_in')} 
+                className={`py-2 px-4 text-sm font-medium border-b-2 transition-colors ${activeTab === 'cert_in' ? 'border-blue-500 text-blue-400' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
+              >
+                CERT-In 6-Hour Report
+              </button>
+              <button 
+                onClick={() => setActiveTab('dpbi')} 
+                className={`py-2 px-4 text-sm font-medium border-b-2 transition-colors ${activeTab === 'dpbi' ? 'border-blue-500 text-blue-400' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
+              >
+                DPBI 72-Hour Notice
+              </button>
+              <button 
+                onClick={() => setActiveTab('consumer')} 
+                className={`py-2 px-4 text-sm font-medium border-b-2 transition-colors ${activeTab === 'consumer' ? 'border-blue-500 text-blue-400' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
+              >
+                Consumer Advisory
+              </button>
+            </div>
+
+            <div className="bg-slate-950 p-4 rounded-lg border border-slate-800 h-64 overflow-y-auto relative">
+              {activeTab === 'cert_in' && (
+                <pre className="text-xs text-slate-300 font-mono whitespace-pre-wrap">{simResult.compliance_reports.cert_in_report}</pre>
+              )}
+              {activeTab === 'dpbi' && (
+                <pre className="text-xs text-slate-300 font-mono whitespace-pre-wrap">{simResult.compliance_reports.dpdp_board_notice}</pre>
+              )}
+              {activeTab === 'consumer' && (
+                <pre className="text-xs text-slate-300 font-mono whitespace-pre-wrap">{simResult.compliance_reports.consumer_advisory}</pre>
+              )}
             </div>
           </div>
         )}

@@ -1,121 +1,180 @@
 import os
-from typing import TypedDict, List
+import json
+from typing import TypedDict
 from langgraph.graph import StateGraph, END
 from groq import Groq
 from dotenv import load_dotenv
 
-# Automatically load environment variables from the backend/.env file
 load_dotenv()
-
-# Safely retrieve the API key from the system environment
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
-# Initialize the Groq Client safely if the key exists
 client = None
 if GROQ_API_KEY:
     client = Groq(api_key=GROQ_API_KEY)
-else:
-    print("[WARN] GROQ_API_KEY not found in environment variables. Running in deterministic fallback mode.")
 
-# ---------------------------------------------------------
-# 1. Define the Shared Memory State
-# ---------------------------------------------------------
 class AgentState(TypedDict):
-    asset_name: str
+    topology: dict
+    active_kev: dict
+    flagged_asset_id: str
     gmis_score: float
     risk_tier: str
-    attack_path: List[str]
-    cert_in_report: dict
-    dpdp_status: str
+    patch_window_status: str
+    lateral_attack_path: str
+    compliance_reports: dict
 
-# ---------------------------------------------------------
-# 2. Define the Agents (Nodes)
-# ---------------------------------------------------------
+def prioritizer_agent(state: AgentState):
+    """
+    Agent 1 (Deterministic): Evaluates static topology against active KEV.
+    """
+    kev = state.get("active_kev", {})
+    topology = state.get("topology", {})
+    
+    affected_node_id = kev.get("affected_node")
+    affected_node = next((n for n in topology.get("nodes", []) if n["id"] == affected_node_id), None)
+    
+    if affected_node:
+        criticality = affected_node.get("criticality", 0)
+        is_internet = affected_node.get("is_internet_facing", False)
+        
+        if is_internet or criticality >= 85:
+            state["flagged_asset_id"] = affected_node_id
+            state["gmis_score"] = float(max(95, criticality))
+            state["risk_tier"] = "CRITICAL"
+            state["patch_window_status"] = "12-hour CERT-In mitigation window has started."
+        else:
+            state["flagged_asset_id"] = affected_node_id
+            state["gmis_score"] = 40.0
+            state["risk_tier"] = "MODERATE"
+            state["patch_window_status"] = "Standard 72-hour patch window."
+    else:
+        state["flagged_asset_id"] = "Unknown"
+        state["gmis_score"] = 0.0
+        state["risk_tier"] = "UNKNOWN"
+        state["patch_window_status"] = "UNKNOWN"
+        
+    return state
+
+def modeler_agent(state: AgentState):
+    """
+    Agent 2 (LLM): Predicts the likely lateral attack path.
+    """
+    if state.get("gmis_score", 0) < 80:
+        state["lateral_attack_path"] = "Minimal lateral movement expected due to low risk tier."
+        return state
+        
+    if not client:
+        # Fallback mock for demo if no API key is provided
+        state["lateral_attack_path"] = f"The attacker will likely leverage the unauthenticated RCE on {state['flagged_asset_id']} to bypass edge security. From there, they are predicted to pivot internally toward the Core Database to exfiltrate sensitive citizen records."
+        return state
+        
+    prompt = f"""
+    You are an elite cyber threat modeler.
+    An unauthenticated RCE vulnerability ({state['active_kev'].get('cve_id')}) has been identified on the {state['flagged_asset_id']}.
+    The infrastructure topology contains these nodes: {[n['id'] for n in state['topology'].get('nodes', [])]}.
+    Write a concise, 2-sentence prediction of the likely lateral attack path from the compromised node to a sensitive internal node (like a database or microservice).
+    """
+    
+    try:
+        completion = client.chat.completions.create(
+            messages=[{"role": "user", "content": prompt}],
+            model="llama-3.1-8b-instant",
+            temperature=0.3,
+            max_tokens=100
+        )
+        state["lateral_attack_path"] = completion.choices[0].message.content.strip()
+    except Exception as e:
+        state["lateral_attack_path"] = f"Prediction failed due to API error: {e}"
+        
+    return state
+
 def compliance_agent(state: AgentState):
     """
-    Calculates the deterministic risk tiers and default compliance data.
+    Agent 3 (LLM with JSON Schema): Generates exactly three compliance reports if PII is at risk.
     """
-    score = state.get("gmis_score", 0)
+    topology = state.get("topology", {})
+    has_pii_at_risk = any(n.get("contains_pii") for n in topology.get("nodes", []))
     
-    if score >= 85:
-        report = {
-            "severity": "CRITICAL BREACH",
-            "action_required": "Mandatory CERT-In Notification within 6 Hours. Deploy autonomous containment playbooks immediately.",
-            "legal_directive": "Initiate DPDP Data Fiduciary protocols. High probability of citizen data exposure. Prepare public disclosure."
+    if state.get("gmis_score", 0) < 80 or not has_pii_at_risk:
+        state["compliance_reports"] = {
+            "cert_in_report": "N/A - Risk below critical threshold or no PII at risk.",
+            "dpdp_board_notice": "N/A - Risk below critical threshold or no PII at risk.",
+            "consumer_advisory": "N/A - Risk below critical threshold or no PII at risk."
         }
-        status = "BREACH PROTOCOL INITIATED"
-    elif score >= 60:
-        report = {
-            "severity": "HIGH RISK",
-            "action_required": "Prepare preliminary incident report. 24-Hour resolution window.",
-            "legal_directive": "Monitor for lateral movement toward citizen databases. Enforce strict access logging."
-        }
-        status = "ELEVATED MONITORING"
-    else:
-        report = {
-            "severity": "MODERATE",
-            "action_required": "Standard 72-Hour Patch Cycle",
-            "legal_directive": "Minimal risk to citizen PII. Normal operations."
-        }
-        status = "SECURE"
-        
-    return {"cert_in_report": report, "dpdp_status": status}
-
-def executive_summary_agent(state: AgentState):
-    """
-    The Generative AI Brain. Uses Groq (Llama 3) via the environment key
-    to dynamically rewrite the CERT-In directive based on the attack path.
-    """
-    # Force a fallback if the environment key was never loaded
-    if not client:
         return state
 
-    path_string = " ➔ ".join(state['attack_path'])
-    prompt = f"""
-    You are an elite Cybersecurity Incident Commander for the Government of India.
-    We just simulated a cyberattack. The target was {state['asset_name']}.
-    The attacker traversed this exact path: {path_string}.
-    The Government Mission Impact Score (GMIS) is {state['gmis_score']}/100.
-    
-    Write a strict, professional, 2-sentence incident response directive. 
-    Do not use introductory phrases like "Here is the directive". Just output the 2 sentences.
-    """
+    if not client:
+        # Fallback mock for demo if no API key is provided
+        state["compliance_reports"] = {
+            "cert_in_report": f"**CERT-In Preliminary Report**\n\nIncident Type: Remote Code Execution\nAffected Asset: {state['flagged_asset_id']}\nSeverity: Critical (GMIS: {state['gmis_score']})\nContainment Action: Initiating 12-hour mandatory patch cycle and segmenting affected network zone.",
+            "dpdp_board_notice": f"**DPBI 72-Hour Regulatory Notice (Section 8(6))**\n\nNature of Personal Data Breach: Potential unauthorized access to PII via compromised edge gateway.\nRoot Cause: Unpatched KEV on {state['flagged_asset_id']}.\nMitigation: Asset isolation and forensic audit initiated. Affected Data Principals are being notified.",
+            "consumer_advisory": "Subject: Important Security Notice Regarding Your Account\n\nDear Citizen,\n\nWe are writing to inform you of a potential security incident involving our network. While we have no direct evidence that your personal data has been misused, we are taking precautionary measures.\n\nWe strongly advise you to enable Two-Factor Authentication (2FA) on your account and remain vigilant against phishing attempts.\n\nSincerely,\nSecurity Team"
+        }
+        return state
 
+    prompt = f"""
+    You are a Chief Compliance Officer for the Government of India.
+    A critical risk (Score: {state['gmis_score']}) has been flagged due to {state['active_kev'].get('cve_id')} on {state['flagged_asset_id']}.
+    The predicted lateral path is: {state['lateral_attack_path']}
+    This path threatens systems containing PII data.
+    
+    Generate exactly three compliance documents as a JSON object with these exact keys:
+    1. "cert_in_report": The CERT-In 6-Hour Report. Draft a preliminary notification formatted to mimic the official CERT-In Incident Reporting Form. Explicitly include the physical location, affected IP address, type of incident, and containment actions taken.
+    2. "dpdp_board_notice": The DPDP Act 72-Hour Detailed Report. Draft the formal Data Protection Board of India (DPBI) notification under Section 8(6) and Rule 7. Include the root cause, mitigation measures, and a summary of how the affected individuals are being notified.
+    3. "consumer_advisory": The Plain-Language Consumer Advisory. Draft an empathetic, jargon-free email template for affected Data Principals. In "concise, clear and plain language" (per DPDP Act), advise them on the breach, likely consequences, and protective steps (e.g., enabling 2FA).
+    
+    CRITICAL RULES FOR JSON OUTPUT:
+    - Return ONLY a valid JSON object matching this EXACT schema:
+    {{
+      "cert_in_report": "Your full report text here...",
+      "dpdp_board_notice": "Your full notice text here...",
+      "consumer_advisory": "Your full email text here..."
+    }}
+    - The values MUST be flat strings. Do NOT create nested objects inside them.
+    - Format the string values using Markdown and escape newlines (\\n) properly.
+    """
+    
     try:
-        # Call the Llama 3 model on Groq
-        chat_completion = client.chat.completions.create(
+        completion = client.chat.completions.create(
             messages=[{"role": "user", "content": prompt}],
             model="llama-3.1-8b-instant",
             temperature=0.2,
-            max_tokens=150
+            response_format={"type": "json_object"}
         )
+        response_json = json.loads(completion.choices[0].message.content)
         
-        # Extract the AI's response
-        ai_directive = chat_completion.choices[0].message.content.strip()
-        
-        # Dynamically overwrite the default text with the true AI generation
-        state["cert_in_report"]["action_required"] = f"[GenAI OVERRIDE] {ai_directive}"
-        
-    except Exception as e:
-        # If the API limits out or network connectivity breaks, fallback safely
-        print(f"[ERROR] Groq API execution failed, falling back safely: {e}")
-        pass
+        def safe_get(key):
+            val = response_json.get(key)
+            if isinstance(val, (dict, list)):
+                return json.dumps(val, indent=2)
+            if not val:
+                return "Missing or empty report from LLM."
+            return str(val)
 
+        state["compliance_reports"] = {
+            "cert_in_report": safe_get("cert_in_report"),
+            "dpdp_board_notice": safe_get("dpdp_board_notice"),
+            "consumer_advisory": safe_get("consumer_advisory")
+        }
+    except Exception as e:
+        state["compliance_reports"] = {
+            "error": f"Failed to generate reports: {e}",
+            "cert_in_report": "N/A",
+            "dpdp_board_notice": "N/A",
+            "consumer_advisory": "N/A"
+        }
+        
     return state
 
-# ---------------------------------------------------------
-# 3. Build the LangGraph Orchestrator
-# ---------------------------------------------------------
+# Orchestrate LangGraph
 workflow = StateGraph(AgentState)
 
-# Add the agents to the graph
-workflow.add_node("compliance_officer", compliance_agent)
-workflow.add_node("executive_brief", executive_summary_agent)
+workflow.add_node("prioritizer_agent", prioritizer_agent)
+workflow.add_node("modeler_agent", modeler_agent)
+workflow.add_node("compliance_agent", compliance_agent)
 
-# Define the flow sequence (Entry -> Compliance -> GenAI -> End)
-workflow.set_entry_point("compliance_officer")
-workflow.add_edge("compliance_officer", "executive_brief")
-workflow.add_edge("executive_brief", END)
+workflow.set_entry_point("prioritizer_agent")
+workflow.add_edge("prioritizer_agent", "modeler_agent")
+workflow.add_edge("modeler_agent", "compliance_agent")
+workflow.add_edge("compliance_agent", END)
 
-# Compile the engine into an executable application imported by main.py
 sentinel_ai_orchestrator = workflow.compile()
