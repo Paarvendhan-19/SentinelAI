@@ -1,4 +1,5 @@
-import React, { useEffect, useState, useRef, FormEvent } from 'react';
+import { useEffect, useState, useRef } from 'react';
+import type { FormEvent } from 'react';
 import ReactFlow, { Background, Controls, MiniMap, useNodesState, useEdgesState, MarkerType } from 'reactflow';
 import type { Node, Edge } from 'reactflow';
 import 'reactflow/dist/style.css';
@@ -62,9 +63,7 @@ const initialEdgeTypes = {};
 export default function App() {
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
-  const [loading, setLoading] = useState<boolean>(true);
 
-  const [entryPoint, setEntryPoint] = useState<string>('Internet');
   const [targetAsset, setTargetAsset] = useState<string>('Public_Gateway');
   const [exploitability, setExploitability] = useState<number>(85);
 
@@ -106,7 +105,6 @@ export default function App() {
 
   const fetchTopology = async () => {
     try {
-      setLoading(true);
       addLog("Initializing NetworkX topology sync...", "info");
       const res = await fetch(`${API_BASE_URL}/api/v1/topology`);
       if (!res.ok) throw new Error("Failed to fetch topology");
@@ -160,8 +158,6 @@ export default function App() {
     } catch (err) {
       console.error(err);
       addLog("Failed to synchronize infrastructure topology.", "critical");
-    } finally {
-      setLoading(false);
     }
   };
 
