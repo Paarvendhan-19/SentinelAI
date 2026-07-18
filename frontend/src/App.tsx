@@ -102,11 +102,13 @@ export default function App() {
     setAuditLogs(prev => [...prev, { id: crypto.randomUUID(), timestamp: timeString, message, type }]);
   };
 
+  const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
+
   const fetchTopology = async () => {
     try {
       setLoading(true);
       addLog("Initializing NetworkX topology sync...", "info");
-      const res = await fetch('http://127.0.0.1:8000/api/v1/topology');
+      const res = await fetch(`${API_BASE_URL}/api/v1/topology`);
       if (!res.ok) throw new Error("Failed to fetch topology");
 
       const data = await res.json();
@@ -186,7 +188,7 @@ export default function App() {
       }));
       
       // Start SSE for live logs
-      const eventSource = new EventSource(`http://127.0.0.1:8000/api/v1/stream-logs?asset=${targetAsset}`);
+      const eventSource = new EventSource(`${API_BASE_URL}/api/v1/stream-logs?asset=${targetAsset}`);
       eventSource.onmessage = (event) => {
         try {
           const log = JSON.parse(event.data);
@@ -197,7 +199,7 @@ export default function App() {
       };
       
       // Trigger API Post to run LangGraph logic
-      const res = await fetch('http://127.0.0.1:8000/api/v1/analyze', {
+      const res = await fetch(`${API_BASE_URL}/api/v1/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
